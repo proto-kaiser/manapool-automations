@@ -9,7 +9,7 @@ services:
       - TZ=${TZ:-America/New_York}
     volumes:
       - cups_config:/etc/cups
-      - /mnt/tank/configs/manapool-printer/cupsd.conf:/tmp/cupsd.conf
+      - /mnt/the_red_wolf/configs/manapool-printer/cupsd.conf:/tmp/cupsd.conf
     command:
       [
         "/bin/sh",
@@ -24,7 +24,7 @@ services:
     depends_on:
       - cups
     volumes:
-      - /mnt/tank/configs/manapool-printer/data:/data
+      - /mnt/the_red_wolf/configs/manapool-printer/data:/data
     environment:
       - TZ=${TZ:-America/New_York}
       - MANAPOOL_API_KEY=${MANAPOOL_API_KEY}
@@ -44,9 +44,28 @@ services:
       - MANAPOOL_EMAIL=${MANAPOOL_EMAIL}
       - PRICE_UPDATE_INTERVAL=${PRICE_UPDATE_INTERVAL:-14400}
       - PRICE_MODIFIER=${PRICE_MODIFIER:--1}
-      - MIN_CONFIDENCE=${MIN_CONFIDENCE:-0.5}
+      - MIN_CONFIDENCE=${MIN_CONFIDENCE:-0}
+      - MIN_OTHER_LISTINGS=${MIN_OTHER_LISTINGS:-1}
       - ROUND_TO=${ROUND_TO:-1}
       - MAX_CHANGE_PCT=${MAX_CHANGE_PCT:-${MAX_REDUCTION_PCT:-15}}
+
+  manapool-deals:
+    image: manapool-deals:latest
+    container_name: manapool-deals
+    restart: unless-stopped
+    volumes:
+      - /mnt/the_red_wolf/configs/manapool-printer/data:/data
+    environment:
+      - TZ=${TZ:-America/New_York}
+      - DEAL_CHECK_INTERVAL=${DEAL_CHECK_INTERVAL:-900}
+      - DEAL_MIN_DISCOUNT_PCT=${DEAL_MIN_DISCOUNT_PCT:-30}
+      - DEAL_MIN_MARKET_PRICE=${DEAL_MIN_MARKET_PRICE:-5}
+      - DEAL_CONDITION=${DEAL_CONDITION:-NM}
+      - DEAL_INCLUDE_FOILS=${DEAL_INCLUDE_FOILS:-true}
+      - DEAL_MIN_RECENT_SALES=${DEAL_MIN_RECENT_SALES:-3}
+      - DEAL_SALES_WINDOW_DAYS=${DEAL_SALES_WINDOW_DAYS:-90}
+      - DEAL_MAX_ALERTS=${DEAL_MAX_ALERTS:-50}
+      - DISCORD_WEBHOOK_URL=${DISCORD_WEBHOOK_URL:-}
 
 volumes:
   cups_config:

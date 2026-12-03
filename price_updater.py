@@ -9,7 +9,13 @@ Environment variables (set in Portainer):
   MANAPOOL_EMAIL       — your ManaPool email
   PRICE_UPDATE_INTERVAL — seconds between updates (default: 3600 = 1 hour)
   PRICE_MODIFIER       — percentage modifier relative to market low (default: -1)
-  MIN_CONFIDENCE       — minimum market confidence 0-1 (default: 0.5)
+  MIN_CONFIDENCE       — minimum market confidence 0-1. 0 turns the check off,
+                         so cards with no confidence data are repriced too
+                         (default: 0)
+  MIN_OTHER_LISTINGS   — skip cards with fewer than this many competing
+                         listings, so a card nobody else sells keeps its price
+                         instead of being repriced off its own price every
+                         run. 0 turns the check off (default: 1)
   ROUND_TO             — round to nearest cents value (default: 1)
   MAX_CHANGE_PCT       — skip items whose price would move more than this many
                          percent in either direction (default: 15). The legacy
@@ -32,7 +38,8 @@ API_BASE = "https://manapool.com/api/v1"
 
 UPDATE_INTERVAL = int(os.environ.get("PRICE_UPDATE_INTERVAL", "14400"))
 PRICE_MODIFIER = float(os.environ.get("PRICE_MODIFIER", "-1"))
-MIN_CONFIDENCE = float(os.environ.get("MIN_CONFIDENCE", "0.5"))
+MIN_CONFIDENCE = float(os.environ.get("MIN_CONFIDENCE", "0"))
+MIN_OTHER_LISTINGS = int(os.environ.get("MIN_OTHER_LISTINGS", "1"))
 ROUND_TO = int(os.environ.get("ROUND_TO", "1"))
 # The API's maxAllowedChange is an integer percentage and applies to both
 # increases and decreases.
@@ -61,20 +68,53 @@ def api_headers() -> dict:
 
 def build_payload() -> dict:
     """Build the bulk price request payload from the configured settings."""
+    pricing = {
+        "strategy": "market_low_percentage",
+        "modifier": PRICE_MODIFIER,
+        "roundTo": ROUND_TO,
+        "maxAllowedChange": MAX_CHANGE_PCT,
+    }
+    # With minConfidence set, the API skips every card that has no confidence
+    # data, so it is left out entirely when the check is off.
+    if MIN_CONFIDENCE > 0:
+        pricing["minConfidence"] = MIN_CONFIDENCE
+    if MIN_OTHER_LISTINGS > 0:
+        pricing["minOtherListings"] = MIN_OTHER_LISTINGS
     return {
         "filters": {
             "productFilters": {"productType": "mtg_single"},
             "inventoryFilters": {"minQuantity": 1},
         },
-        "pricing": {
-            "strategy": "market_low_percentage",
-            "modifier": PRICE_MODIFIER,
-            "roundTo": ROUND_TO,
-            "minConfidence": MIN_CONFIDENCE,
-            "maxAllowedChange": MAX_CHANGE_PCT,
-        },
+        "pricing": pricing,
         "excludeLetterShippingDisabledSellers": False,
     }
+
+
+# Preview counts to log, in order. Other skip reasons are logged when nonzero.
+PREVIEW_COUNTS = [
+    ("Total items", "totalItems"),
+    ("Would update", "successfulItems"),
+    ("No change", "skippedNoChange"),
+    ("At minimum", "skippedAtMinimum"),
+    ("Below minimum", "skippedReducedToMinimum"),
+    ("No market data", "skippedNoMarketData"),
+    ("Few competitors", "skippedInsufficientOtherListings"),
+    ("No confidence", "skippedNoConfidenceData"),
+    ("Low confidence", "skippedBelowMinConfidence"),
+    ("Zero price", "skippedZeroPrice"),
+    ("Exceeds thresh", "skippedExceedsThreshold"),
+]
+
+
+def log_counts(counts: dict):
+    """Log the preview counts, plus any skip reason missing from PREVIEW_COUNTS."""
+    for label, key in PREVIEW_COUNTS:
+        log(f"    {label:<16}: {counts.get(key, '?')}")
+    # skippedItems is the total of all skip reasons, not a reason itself.
+    shown = {key for _, key in PREVIEW_COUNTS} | {"skippedItems"}
+    for key, value in counts.items():
+        if key.startswith("skipped") and key not in shown and value:
+            log(f"    {key:<16}: {value}")
 
 
 def run_preview() -> bool:
@@ -97,16 +137,7 @@ def run_preview() -> bool:
         metrics = stats.get("metrics", {})
 
         log("  ── Preview ──")
-        log(f"    Total items     : {counts.get('totalItems', '?')}")
-        log(f"    Would update    : {counts.get('successfulItems', '?')}")
-        log(f"    No change       : {counts.get('skippedNoChange', '?')}")
-        log(f"    At minimum      : {counts.get('skippedAtMinimum', '?')}")
-        log(f"    Below minimum   : {counts.get('skippedReducedToMinimum', '?')}")
-        log(f"    No market data  : {counts.get('skippedNoMarketData', '?')}")
-        log(f"    No confidence   : {counts.get('skippedNoConfidenceData', '?')}")
-        log(f"    Low confidence  : {counts.get('skippedBelowMinConfidence', '?')}")
-        log(f"    Zero price      : {counts.get('skippedZeroPrice', '?')}")
-        log(f"    Exceeds thresh  : {counts.get('skippedExceedsThreshold', '?')}")
+        log_counts(counts)
 
         avg_old = metrics.get("avgOldPriceCents")
         avg_new = metrics.get("avgNewPriceCents")
@@ -209,7 +240,12 @@ def main():
     log("  Strategy : market_low_percentage")
     log(f"  Modifier : {PRICE_MODIFIER}%")
     log(f"  Max chg  : {MAX_CHANGE_PCT}%")
-    log(f"  Min conf : {MIN_CONFIDENCE}")
+    log(f"  Min conf : {MIN_CONFIDENCE if MIN_CONFIDENCE > 0 else 'off'}")
+    log(
+        f"  Min other: {MIN_OTHER_LISTINGS} competing listing(s)"
+        if MIN_OTHER_LISTINGS > 0
+        else "  Min other: off"
+    )
     log(f"  Round to : {ROUND_TO}¢")
     log(f"  Interval : every {UPDATE_INTERVAL}s")
     log("=" * 50)

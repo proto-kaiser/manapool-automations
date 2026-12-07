@@ -1,4 +1,4 @@
-﻿<!doctype html>
+<!doctype html>
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
@@ -90,9 +90,16 @@
         color: #666;
       }
 
-      .address-block {
+      .address-and-qr {
+        display: flex;
+        gap: 20px;
         margin-top: auto;
         margin-bottom: 0.6in;
+        align-items: flex-end;
+      }
+
+      .address-block {
+        flex: 1;
         line-height: 1.5;
         font-size: 11pt;
         padding-left: 0.5in;
@@ -178,13 +185,14 @@
 
       .receipt-qr {
         display: flex;
+        flex-direction: column;
         align-items: center;
-        gap: 14px;
-        margin-top: 24px;
+        gap: 8px;
         padding: 12px 14px;
         border: 1px solid #ddd;
         border-radius: 8px;
         break-inside: avoid;
+        flex-shrink: 0;
       }
 
       .receipt-qr img {
@@ -225,22 +233,33 @@
         </div>
       </div>
 
-      <div class="address-block">
-        {% set addr = shipping_address %}
-        <div>{{ buyer.get('name', buyer.get('username', '')) }}</div>
-        {% if addr.get('line1') %}
-        <div>{{ addr['line1'] }}</div>
-        {% endif %} {% if addr.get('line2') %}
-        <div>{{ addr['line2'] }}</div>
-        {% endif %}
-        <div>
-          {% if addr.get('city') %}{{ addr['city'] }}{% endif %}{% if
-          addr.get('state') %}, {{ addr['state'] }}{% endif %}{% if
-          addr.get('postal_code') %} {{ addr['postal_code'] }}{% endif %}
+      <div class="address-and-qr">
+        <div class="address-block">
+          {% set addr = shipping_address %}
+          <div>{{ buyer.get('name', buyer.get('username', '')) }}</div>
+          {% if addr.get('line1') %}
+          <div>{{ addr['line1'] }}</div>
+          {% endif %} {% if addr.get('line2') %}
+          <div>{{ addr['line2'] }}</div>
+          {% endif %}
+          <div>
+            {% if addr.get('city') %}{{ addr['city'] }}{% endif %}{% if
+            addr.get('state') %}, {{ addr['state'] }}{% endif %}{% if
+            addr.get('postal_code') %} {{ addr['postal_code'] }}{% endif %}
+          </div>
+          {% if addr.get('country') and addr.get('country') not in ['US', 'United
+          States'] %}
+          <div>{{ addr['country'] }}</div>
+          {% endif %}
         </div>
-        {% if addr.get('country') and addr.get('country') not in ['US', 'United
-        States'] %}
-        <div>{{ addr['country'] }}</div>
+        {% if receipt_qr %}
+        <div class="receipt-qr">
+          <img src="{{ receipt_qr }}" alt="Confirm receipt QR code" />
+          <div class="receipt-title">Got your order? Let us know!</div>
+          <div class="receipt-text">
+            Scan this code to confirm you received your package.
+          </div>
+        </div>
         {% endif %}
       </div>
     </div>
@@ -305,17 +324,5 @@
         </tr>
       </tfoot>
     </table>
-
-    {% if receipt_qr %}
-    <div class="receipt-qr">
-      <img src="{{ receipt_qr }}" alt="Confirm receipt QR code" />
-      <div>
-        <div class="receipt-title">Got your order? Let us know!</div>
-        <div class="receipt-text">
-          Scan this code to confirm you received your package.
-        </div>
-      </div>
-    </div>
-    {% endif %}
   </body>
 </html>

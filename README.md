@@ -74,7 +74,8 @@ sudo docker build -t manapool-deals -f Dockerfile.deals .
 | `MAX_CHANGE_PCT`        | `15` (max % price move per card, up or down; `MAX_REDUCTION_PCT` still works) |
 | `TZ`                    | `America/New_York` (container timezone) |
 
-   **manapool-deals** needs no ManaPool API key, and all of its settings are
+   **manapool-deals** needs no ManaPool API key (unless you use the buy list,
+   below), and all of its settings are
    optional (defaults shown below). Add `DISCORD_WEBHOOK_URL` to get alerts in
    Discord; without it, deals only appear in the container logs.
 
@@ -104,6 +105,58 @@ sudo docker build -t manapool-deals -f Dockerfile.deals .
    To create a Discord webhook, open **Server Settings → Integrations →
    Webhooks → New Webhook** in Discord, pick a channel, and click
    **Copy Webhook URL**. Treat the URL like a password.
+
+   **Buy list (optional).** manapool-deals can also watch for specific cards
+   and ping you when one is listed far enough below market. Put a buy list at
+   `data/buy_list.json` (the `/data` volume), for example:
+
+   ```json
+   [
+     { "name": "Urborg, Tomb of Yawgmoth", "min_discount_pct": 50 },
+     { "name": "Sol Ring", "min_discount_pct": 40, "quantity": 4,
+       "max_price": 3, "finish": "nonfoil", "condition": "NM" }
+   ]
+   ```
+
+   | Field              | Meaning                                                                 |
+   | ------------------ | ----------------------------------------------------------------------- |
+   | `name`             | Card name (required). Every printing of the card counts.               |
+   | `min_discount_pct` | % below market, recent sales and TCGPlayer to match (default `DEAL_MIN_DISCOUNT_PCT`) |
+   | `quantity`         | Copies wanted; only used for automatic buying, which stops once reached (default `1`) |
+   | `max_price`        | Most dollars to pay per copy, shipping included (optional)             |
+   | `finish`           | `any`, `nonfoil` or `foil` (foil includes etched) (default `any`)      |
+   | `condition`        | `LP` (Lightly Played or better, so NM or LP) or `NM` (default `LP`)    |
+
+   The file is re-read on every check, so edits apply without a restart.
+   Buy list cards ignore `DEAL_MIN_MARKET_PRICE` and `DEAL_CONDITION`. Foil
+   entries need `DEAL_INCLUDE_FOILS=true`.
+
+   When a card matches, the optimizer finds the cheapest English listings of
+   that printing. It only counts if the price **with shipping and the 4.2%
+   buyer fee** is still `min_discount_pct` below the lowest of market, recent
+   sales and TCGPlayer (and under `max_price`). A match is posted to Discord
+   in its own purple **BUY NOW by card** message, pinging
+   `DISCORD_BUY_MENTION`, with the estimated total. Open the link and check
+   out by card on ManaPool. Each listing is posted once. Keep the entry on
+   the list until you've bought what you want, then remove it.
+
+   **Automatic buying (store credit only).** The ManaPool API can only pay
+   with store credit, not a card. With `DEAL_AUTOBUY=true`, matches are bought
+   automatically with your credit balance (no buyer fee), within the spending
+   limits below, and posted in gold. Purchases are recorded in
+   `data/buy_list_state.json`.
+
+| Variable                 | Value                                                                  |
+| ------------------------ | ---------------------------------------------------------------------- |
+| `MANAPOOL_API_KEY`, `MANAPOOL_EMAIL` | Needed to price matches (same as above)                    |
+| `DISCORD_BUY_MENTION`    | Who to ping for buy list matches: your Discord user ID (a number), or `@here`, or `<@&ROLE_ID>` (blank = no ping) |
+| `DEAL_AUTOBUY`           | `false` (post matches to buy by card). `true` buys with store credit   |
+| `DEAL_AUTOBUY_MAX_ORDER` | `25` (autobuy only: most dollars one order may cost, tax included; `0` = no limit) |
+| `DEAL_AUTOBUY_MAX_DAILY` | `100` (autobuy only: most dollars spent in any 24 hours; `0` = no limit) |
+| `BUYER_NAME`, `BUYER_ADDRESS_LINE1`, `BUYER_ADDRESS_LINE2`, `BUYER_CITY`, `BUYER_STATE`, `BUYER_POSTAL_CODE`, `BUYER_COUNTRY` | Autobuy only: shipping and billing address (country `US` or `CA`; line 2 optional) |
+
+   To find your Discord user ID, turn on **User Settings → Advanced →
+   Developer Mode**, then right-click your name and choose **Copy User ID**.
 
 8. Click **Deploy the stack**
 

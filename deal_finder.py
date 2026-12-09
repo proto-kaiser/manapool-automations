@@ -46,6 +46,9 @@ Buy list (all optional; see README for the file format):
                            0 for no limit (default: 25)
   DEAL_AUTOBUY_MAX_DAILY — (DEAL_AUTOBUY only) most dollars to spend in any 24 hours. 0 for no
                            limit (default: 100)
+  DEAL_BUY_MAX_LOOKUPS   — most buy list matches to price per check; the
+                           optimizer is rate limited, so the rest wait for the
+                           next check (default: 5)
   MANAPOOL_EMAIL         — your ManaPool email (needed to buy or estimate)
   MANAPOOL_API_KEY       — your ManaPool API access token
   BUYER_NAME, BUYER_ADDRESS_LINE1, BUYER_ADDRESS_LINE2 (optional), BUYER_CITY,
@@ -94,6 +97,7 @@ BUY_LIST_FILE = os.environ.get("BUY_LIST_FILE") or "/data/buy_list.json"
 AUTOBUY = env_flag("DEAL_AUTOBUY", "false")
 AUTOBUY_MAX_ORDER_CENTS = env_cents("DEAL_AUTOBUY_MAX_ORDER", "25")
 AUTOBUY_MAX_DAILY_CENTS = env_cents("DEAL_AUTOBUY_MAX_DAILY", "100")
+BUY_MAX_LOOKUPS = int(os.environ.get("DEAL_BUY_MAX_LOOKUPS") or "5")
 API_EMAIL = os.environ.get("MANAPOOL_EMAIL", "").strip()
 API_KEY = os.environ.get("MANAPOOL_API_KEY", "").strip()
 SHIPPING_ADDRESS = {
@@ -423,6 +427,17 @@ def fetch_tcgplayer_price(deal: dict) -> int | None:
 class BuyError(Exception):
     """A ManaPool buyer API call failed."""
 
+    def __init__(self, message: str, status_code: int | None = None):
+        super().__init__(message)
+        self.status_code = status_code
+
+    @property
+    def transient(self) -> bool:
+        """True when the call may work later: rate limited or a server error."""
+        return self.status_code is not None and (
+            self.status_code == 429 or self.status_code >= 500
+        )
+
 
 BUY_NOW = "BUY NOW by card"  # status prefix for a match to check out yourself
 CARD_BUYER_FEE_PCT = 4.2  # ManaPool's buyer fee on singles paid by card
@@ -513,15 +528,19 @@ def load_buy_state() -> dict:
     return {
         "attempted": state.get("attempted", {}),
         "purchases": state.get("purchases", []),
+        # Cheapest shipping seen from one seller, to skip hopeless matches
+        # without calling the rate-limited optimizer.
+        "min_shipping_cents": state.get("min_shipping_cents"),
+        # Tried deals that only failed on shipping, to retry in a bundle.
+        "shipping_short": state.get("shipping_short", {}),
     }
 
 
 def save_buy_state(state: dict):
     """Persist buy state, forgetting attempts at deals not seen within the TTL."""
     cutoff = time.time() - STATE_TTL_SECONDS
-    state["attempted"] = {
-        key: seen for key, seen in state["attempted"].items() if seen >= cutoff
-    }
+    for name in ("attempted", "shipping_short"):
+        state[name] = {key: seen for key, seen in state[name].items() if seen >= cutoff}
     Path(BUY_STATE_FILE).write_text(json.dumps(state, indent=1), encoding="utf-8")
 
 
@@ -537,7 +556,9 @@ def buyer_api(method: str, path: str, **kwargs) -> dict:
         method, f"{API_BASE}{path}", headers=headers, timeout=60, **kwargs
     )
     if not resp.ok:
-        raise BuyError(f"{path} returned {resp.status_code}: {resp.text[:200]}")
+        raise BuyError(
+            f"{path} returned {resp.status_code}: {resp.text[:200]}", resp.status_code
+        )
     # The optimizer can stream NDJSON, one increasingly optimized cart per line;
     # the last line is the best one.
     lines = [line for line in resp.text.splitlines() if line.strip()]
@@ -546,23 +567,30 @@ def buyer_api(method: str, path: str, **kwargs) -> dict:
     return json.loads(lines[-1])
 
 
-def optimize_cart(deal: dict, quantity: int) -> dict:
-    """Ask the optimizer for the cheapest listings of the deal's exact printing."""
-    item = {
-        "type": "mtg_single",
-        "name": deal["name"],
-        "card_id": deal["card_id"],
-        "mtgjson_id": deal["card_id"],
-        "language_ids": ["EN"],
-        "finish_ids": [deal["finish_id"]],
-        "condition_ids": sorted(CONDITION_RULES[deal["condition"]][1]),
-        "quantity_requested": quantity,
-    }
+def optimize_cart(items: list) -> dict:
+    """Ask the optimizer for the cheapest listings of each deal's exact printing.
+
+    items is a list of (deal, quantity). With several items the optimizer
+    groups them by seller where that saves shipping.
+    """
+    cart = [
+        {
+            "type": "mtg_single",
+            "name": deal["name"],
+            "card_id": deal["card_id"],
+            "mtgjson_id": deal["card_id"],
+            "language_ids": ["EN"],
+            "finish_ids": [deal["finish_id"]],
+            "condition_ids": sorted(CONDITION_RULES[deal["condition"]][1]),
+            "quantity_requested": quantity,
+        }
+        for deal, quantity in items
+    ]
     return buyer_api(
         "POST",
         "/buyer/optimizer",
         json={
-            "cart": [item],
+            "cart": cart,
             "model": "lowest_price",
             "destination_country": SHIPPING_ADDRESS["country"],
         },
@@ -595,62 +623,29 @@ def listing_matches(listing: dict | None, deal: dict, ceiling: float) -> bool:
     )
 
 
-def price_problem(cost_cents: int, copies: int, ceiling: float) -> str | None:
-    """Return why the delivered price per copy is too high, or None if it isn't."""
-    per_copy = cost_cents / copies
-    if per_copy > ceiling:
-        return (
-            f"skipped: {dollars(per_copy)} a copy with shipping is over "
-            f"the {dollars(ceiling)} limit"
-        )
-    return None
-
-
-def spending_problem(
-    cost_cents: int, total_cents: int, copies: int, ceiling: float, purchases: list
-) -> str | None:
-    """Return why an order shouldn't be bought, or None if it is within every limit.
+def spending_problem(cost_cents: int, total_cents: int, purchases: list) -> str | None:
+    """Return why an order is over the spending limits or credit, or None.
 
     cost_cents is what the cards cost delivered (no tax); total_cents is the charge.
     """
-    problem = price_problem(cost_cents, copies, ceiling)
-    if problem:
-        return problem
     if AUTOBUY_MAX_ORDER_CENTS and total_cents > AUTOBUY_MAX_ORDER_CENTS:
         return (
-            f"skipped: order total {dollars(total_cents)} is over "
+            f"order total {dollars(total_cents)} is over "
             f"DEAL_AUTOBUY_MAX_ORDER ({dollars(AUTOBUY_MAX_ORDER_CENTS)})"
         )
     day_ago = time.time() - 24 * 3600
     spent = sum(p["total_cents"] for p in purchases if p["at"] >= day_ago)
     if AUTOBUY_MAX_DAILY_CENTS and spent + total_cents > AUTOBUY_MAX_DAILY_CENTS:
         return (
-            f"skipped: would bring 24-hour spending to {dollars(spent + total_cents)}, "
+            f"would bring 24-hour spending to {dollars(spent + total_cents)}, "
             f"over DEAL_AUTOBUY_MAX_DAILY ({dollars(AUTOBUY_MAX_DAILY_CENTS)})"
         )
     credit = buyer_api("GET", "/buyer/credit").get("user_credit_cents", 0)
     if credit < total_cents:
         return (
-            f"skipped: store credit {dollars(credit)} is less than "
-            f"the order total {dollars(total_cents)}"
+            f"store credit {dollars(credit)} is less than the order total "
+            f"{dollars(total_cents)} (cards {dollars(cost_cents)})"
         )
-    return None
-
-
-def buy_blocker(entry: dict, purchases: list) -> str | None:
-    """Return why a buy list entry can't be bought right now, or None."""
-    bought = copies_bought(entry, purchases)
-    if bought >= entry["quantity"]:
-        return f"skipped: already bought {bought} of {entry['quantity']}"
-    if not (API_EMAIL and API_KEY):
-        if AUTOBUY:
-            return "skipped: MANAPOOL_EMAIL and MANAPOOL_API_KEY are needed to buy"
-        return (
-            f"{BUY_NOW} — price not checked (set MANAPOOL_EMAIL and "
-            "MANAPOOL_API_KEY for a delivered-price check)"
-        )
-    if AUTOBUY and not all(v for k, v in SHIPPING_ADDRESS.items() if k != "line2"):
-        return "skipped: set the BUYER_* shipping address to buy"
     return None
 
 
@@ -660,39 +655,127 @@ def copies_bought(entry: dict, purchases: list) -> int:
     return sum(p["copies"] for p in purchases if p["name"] == key)
 
 
-def choose_listings(deal: dict, quantity: int, ceiling: float) -> tuple[list, int]:
-    """Pick the cheapest matching listings at or under the ceiling price.
+def copies_wanted(deal: dict, state: dict) -> int:
+    """Copies of the deal's card still to buy."""
+    entry = deal["buy_entry"]
+    return entry["quantity"] - copies_bought(entry, state["purchases"])
 
-    Returns the order lines and an estimated delivered cost (no tax). Without
-    DEAL_AUTOBUY you check out by card, so the estimate includes the buyer fee.
+
+def buy_ceiling(deal: dict) -> float:
+    """Return the most to pay per copy, delivered: the entry's discount off the
+    lowest reference price, and no more than its max_price."""
+    entry = deal["buy_entry"]
+    ceiling = reference_cents(deal) * (1 - entry["min_discount_pct"] / 100)
+    if entry["max_price_cents"] is not None:
+        ceiling = min(ceiling, entry["max_price_cents"])
+    return ceiling
+
+
+def card_price(deal: dict) -> float:
+    """What one copy costs before shipping, paid the way this mode pays.
+
+    The export's price includes the card buyer fee; store credit pays none.
     """
-    cart = optimize_cart(deal, quantity)
-    lines = cart.get("cart", [])
-    listings = fetch_listings([line["inventory_id"] for line in lines])
-    chosen = [
-        {"inventory_id": line["inventory_id"], "quantity_selected": line["quantity_selected"]}
-        for line in lines
-        if listing_matches(listings.get(line["inventory_id"]), deal, ceiling)
-    ]
-    subtotal = sum(
-        listings[line["inventory_id"]]["price_cents"] * line["quantity_selected"]
-        for line in chosen
-    )
+    if AUTOBUY:
+        return deal["price_cents"] / (1 + CARD_BUYER_FEE_PCT / 100)
+    return deal["price_cents"]
+
+
+def buy_blocker(deal: dict, state: dict) -> str | None:
+    """Return why a buy list deal can't be bought at all, or None. Needs no API call."""
+    entry = deal["buy_entry"]
+    if copies_wanted(deal, state) < 1:
+        return f"already bought {entry['quantity']}"
+    if not (API_EMAIL and API_KEY):
+        return "MANAPOOL_EMAIL and MANAPOOL_API_KEY are needed to check shipping"
+    if AUTOBUY and not all(v for k, v in SHIPPING_ADDRESS.items() if k != "line2"):
+        return "set the BUYER_* shipping address to buy"
+    if card_price(deal) > buy_ceiling(deal):
+        return f"{dollars(card_price(deal))} is over the {dollars(buy_ceiling(deal))} limit"
+    return None
+
+
+def could_pass_alone(deal: dict, state: dict) -> bool:
+    """False when even the cheapest shipping seen puts the deal over its limit."""
+    floor = state["min_shipping_cents"]
+    if floor is None:
+        return True
+    per_copy = card_price(deal) + floor / copies_wanted(deal, state)
+    return per_copy <= buy_ceiling(deal)
+
+
+def price_cart(items: list, state: dict) -> dict:
+    """Optimize a cart of buy list deals and work out what it would cost.
+
+    Returns the order lines, the deals they cover (with copies and their share
+    of the subtotal), the estimated delivered cost (no tax), the combined
+    limit and the number of sellers. Records the cheapest shipping seen.
+    """
+    cart = optimize_cart(items)
+    totals = cart.get("totals", {})
+    sellers = totals.get("seller_count") or 1
+    shipping = totals.get("shipping_cents", 0)
+    if cart.get("cart"):
+        known = state["min_shipping_cents"]
+        state["min_shipping_cents"] = min(
+            shipping / sellers, known if known is not None else shipping / sellers
+        )
+    lines, covered = match_lines(cart.get("cart", []), [deal for deal, _ in items])
+    subtotal = sum(c["cents"] for c in covered)
     fee = 0 if AUTOBUY else round(subtotal * CARD_BUYER_FEE_PCT / 100)
-    return chosen, subtotal + fee + cart.get("totals", {}).get("shipping_cents", 0)
+    return {
+        "lines": lines,
+        "covered": covered,
+        "cost": subtotal + fee + shipping,
+        "ceiling": sum(buy_ceiling(c["deal"]) * c["copies"] for c in covered),
+        "sellers": sellers,
+    }
 
 
-def place_order(lines: list, ceiling: float, purchases: list) -> tuple[str | None, dict]:
+def match_lines(cart_lines: list, deals: list) -> tuple[list, list]:
+    """Keep the optimizer's lines whose listing is one of the deals, within its limit.
+
+    Returns (order lines, [{deal, copies, cents}] for each deal covered).
+    """
+    listings = fetch_listings([line["inventory_id"] for line in cart_lines])
+    by_card = {(deal["card_id"], deal["finish_id"]): deal for deal in deals}
+    lines, covered = [], {}
+    for line in cart_lines:
+        listing = listings.get(line["inventory_id"]) or {}
+        single = (listing.get("product") or {}).get("single") or {}
+        deal = by_card.get((single.get("mtgjson_id"), single.get("finish_id")))
+        if not deal or not listing_matches(listing, deal, buy_ceiling(deal)):
+            continue
+        quantity = line["quantity_selected"]
+        lines.append({"inventory_id": line["inventory_id"], "quantity_selected": quantity})
+        entry = covered.setdefault(deal_key(deal), {"deal": deal, "copies": 0, "cents": 0})
+        entry["copies"] += quantity
+        entry["cents"] += listing["price_cents"] * quantity
+    return lines, list(covered.values())
+
+
+def cart_problem(priced: dict) -> str | None:
+    """Return why a priced cart doesn't meet its limit, or None."""
+    if not priced["lines"]:
+        return "no listing left within the limit"
+    if priced["cost"] > priced["ceiling"]:
+        return (
+            f"{dollars(priced['cost'])} with shipping is over "
+            f"the {dollars(priced['ceiling'])} limit"
+        )
+    return None
+
+
+def place_order(priced: dict, purchases: list) -> tuple[str | None, dict]:
     """Create a pending order and buy it with store credit if it is within limits.
 
     Returns (why it wasn't bought or None, the order's final state).
     """
-    copies = sum(line["quantity_selected"] for line in lines)
     address = {k: v for k, v in SHIPPING_ADDRESS.items() if k not in ("name", "line2")}
     order = buyer_api(
         "POST",
         "/buyer/orders/pending-orders",
-        json={"line_items": lines, "shipping_address": address},
+        json={"line_items": priced["lines"], "shipping_address": address},
     )
     totals = order["totals"]
     cost = (
@@ -700,7 +783,9 @@ def place_order(lines: list, ceiling: float, purchases: list) -> tuple[str | Non
         + totals["shipping_cents"]
         + totals.get("gathered_fee_cents", 0)
     )
-    problem = spending_problem(cost, totals["total_cents"], copies, ceiling, purchases)
+    problem = cart_problem({**priced, "cost": cost}) or spending_problem(
+        cost, totals["total_cents"], purchases
+    )
     if problem:
         return problem, order
     return None, buyer_api(
@@ -714,85 +799,182 @@ def place_order(lines: list, ceiling: float, purchases: list) -> tuple[str | Non
     )
 
 
-def attempt_buy(deal: dict, purchases: list) -> tuple[str, dict | None]:
-    """Buy a buy list deal, or without DEAL_AUTOBUY price it for a card checkout.
+def act_on_cart(priced: dict, state: dict) -> str | None:
+    """Buy a priced cart (DEAL_AUTOBUY) or describe it for a card checkout.
 
-    Returns a status for the alert and, when copies were (or would be) bought,
-    the purchase record.
+    Sets buy_status on each deal it covers. Returns why it wasn't bought, or None.
     """
-    entry = deal["buy_entry"]
-    blocker = buy_blocker(entry, purchases)
-    if blocker:
-        return blocker, None
-    ceiling = reference_cents(deal) * (1 - entry["min_discount_pct"] / 100)
-    if entry["max_price_cents"] is not None:
-        ceiling = min(ceiling, entry["max_price_cents"])
-    lines, estimate = choose_listings(
-        deal, entry["quantity"] - copies_bought(entry, purchases), ceiling
-    )
-    if not lines:
-        return f"skipped: no listing left at or under {dollars(ceiling)}", None
-    record = {
-        "name": normalize_name(entry["name"]),
-        "card": card_label(deal),
-        "copies": sum(line["quantity_selected"] for line in lines),
-        "total_cents": estimate,
-        "at": time.time(),
-    }
-
+    covered = priced["covered"]
+    copies = sum(c["copies"] for c in covered)
+    names = ", ".join(c["deal"]["name"] for c in covered)
+    bundle = f" together from one seller: {names}" if len(covered) > 1 else ""
     if not AUTOBUY:
-        problem = price_problem(estimate, record["copies"], ceiling)
-        if problem:
-            return problem, None
         status = (
-            f"{BUY_NOW}: {record['copies']} for about {dollars(estimate)} + tax, "
-            "shipping and buyer fee included"
+            f"{BUY_NOW}: {copies} for about {dollars(priced['cost'])} + tax, "
+            f"shipping and buyer fee included{bundle}"
         )
-        return status, record
+    else:
+        problem, order = place_order(priced, state["purchases"])
+        if problem:
+            return problem
+        total = order["totals"]["total_cents"]
+        order_id = (order.get("order") or {}).get("id", order["id"])
+        subtotal = sum(c["cents"] for c in covered) or 1
+        for c in covered:
+            state["purchases"].append(
+                {
+                    "name": normalize_name(c["deal"]["buy_entry"]["name"]),
+                    "card": card_label(c["deal"]),
+                    "copies": c["copies"],
+                    "total_cents": round(total * c["cents"] / subtotal),
+                    "order_id": order_id,
+                    "at": time.time(),
+                }
+            )
+        status = f"BOUGHT {copies} for {dollars(total)} (order {order_id}){bundle}"
+    for c in covered:
+        c["deal"]["buy_status"] = status
+    return None
 
-    problem, order = place_order(lines, ceiling, purchases)
-    if problem:
-        return problem, None
-    record["total_cents"] = order["totals"]["total_cents"]
-    record["order_id"] = (order.get("order") or {}).get("id", order["id"])
-    status = (
-        f"BOUGHT {record['copies']} for {dollars(record['total_cents'])} "
-        f"(order {record['order_id']})"
-    )
-    return status, record
+
+class BuyLookupLimit(Exception):
+    """This check's optimizer lookups are used up, or the optimizer is rate limited."""
 
 
-def process_buy_list(deals: list) -> list:
-    """Try each buy list deal not tried before. Returns those tried, with buy_status set."""
-    state = load_buy_state()
-    mode = "live" if AUTOBUY else "dry"  # "dry" is notify-only mode
-    tried = []
-    deals = sorted(
-        deals, key=lambda d: discount_pct(d["price_cents"], reference_cents(d)), reverse=True
-    )
-    for deal in deals:
-        entry = deal["buy_entry"]
-        if not entry or discount_pct(
-            deal["price_cents"], reference_cents(deal)
-        ) < entry["min_discount_pct"]:
-            continue
-        key = f"{mode}:{deal_key(deal)}"
-        if key in state["attempted"]:
-            state["attempted"][key] = time.time()  # still listed: keep remembering it
-            continue
+class BuyRun:
+    """One check's pass over the buy list matches."""
+
+    def __init__(self):
+        self.state = load_buy_state()
+        self.mode = "live" if AUTOBUY else "dry"  # "dry" is notify-only mode
+        self.lookups = 0
+        self.tried = []
+
+    def key(self, deal: dict) -> str:
+        """Identify a deal for remembering that it was tried."""
+        return f"{self.mode}:{deal_key(deal)}"
+
+    def price(self, items: list) -> dict:
+        """Price a cart, counting the lookup; raises BuyLookupLimit when out."""
+        if self.lookups >= BUY_MAX_LOOKUPS:
+            raise BuyLookupLimit
+        self.lookups += 1
         try:
-            status, record = attempt_buy(deal, state["purchases"])
-        except (requests.exceptions.RequestException, BuyError, KeyError, ValueError) as e:
-            status, record = f"failed: {e}", None
-        if record and AUTOBUY:
-            state["purchases"].append(record)
-        state["attempted"][key] = time.time()
-        save_buy_state(state)  # save after each try so a crash can't buy twice
-        deal["buy_status"] = status
-        log(f"  🛒 {card_label(deal)}: {status}")
-        tried.append(deal)
-    save_buy_state(state)
-    return tried
+            return price_cart(items, self.state)
+        except BuyError as e:
+            if e.transient:
+                log(f"  ⚠ Optimizer unavailable ({e}) — will retry next check")
+                self.lookups = BUY_MAX_LOOKUPS
+                raise BuyLookupLimit from e
+            raise
+
+    def finish(self, deal: dict, outcome: str, short_on_shipping: bool = False):
+        """Remember a deal was tried and log the outcome (or its buy_status)."""
+        key = self.key(deal)
+        self.state["attempted"][key] = time.time()
+        shipping = self.state.setdefault("shipping_short", {})
+        if short_on_shipping:
+            shipping[key] = time.time()
+        else:
+            shipping.pop(key, None)
+        save_buy_state(self.state)  # save after each so a crash can't buy twice
+        log(f"  🛒 {card_label(deal)}: {deal.get('buy_status') or outcome}")
+        if deal.get("buy_status"):
+            self.tried.append(deal)
+
+    def try_alone(self, deal: dict) -> bool:
+        """Price and act on one deal. Returns True if it only failed on shipping."""
+        try:
+            priced = self.price([(deal, copies_wanted(deal, self.state))])
+            problem = cart_problem(priced)
+            if problem and priced["lines"]:
+                return True
+            problem = problem or act_on_cart(priced, self.state)
+        except (BuyError, requests.exceptions.RequestException, KeyError, ValueError) as e:
+            problem = f"failed: {e}"
+        self.finish(deal, f"skipped: {problem}" if problem else "")
+        return False
+
+    def try_bundle(self, pool: list):
+        """Look for a single-seller cart of pooled deals that meets its limit.
+
+        Drops the deal with the least room under its limit until one works or
+        fewer than two are left. Deals left over are remembered as short on
+        shipping, to retry when a new match joins the pool.
+        """
+        for deal in [d for d in pool if buy_blocker(d, self.state)]:
+            self.finish(deal, f"skipped: {buy_blocker(deal, self.state)}")
+            pool.remove(deal)
+        items = list(pool)
+        while len(items) > 1:
+            try:
+                priced = self.price([(d, copies_wanted(d, self.state)) for d in items])
+                if (
+                    priced["sellers"] == 1
+                    and len(priced["covered"]) > 1
+                    and not cart_problem(priced)
+                ):
+                    problem = act_on_cart(priced, self.state)
+                    for c in priced["covered"]:
+                        self.finish(c["deal"], f"skipped: {problem}")
+                        pool.remove(c["deal"])
+                    break
+            except (BuyError, requests.exceptions.RequestException, KeyError, ValueError) as e:
+                log(f"  ⚠ Bundle check failed: {e}")
+                break
+            items.remove(min(items, key=lambda d: buy_ceiling(d) - card_price(d)))
+        for deal in pool:
+            self.finish(deal, "skipped: over the limit with shipping, alone or bundled", True)
+
+    def run(self, deals: list) -> int:
+        """Try the buy list matches. Returns how many wait for the next check."""
+        attempted = self.state["attempted"]
+        shipping_short = self.state.setdefault("shipping_short", {})
+        new, pool = [], []
+        for deal in deals:
+            if not deal["buy_entry"] or discount_pct(
+                deal["price_cents"], reference_cents(deal)
+            ) < deal["buy_entry"]["min_discount_pct"]:
+                continue
+            key = self.key(deal)
+            if key in attempted:
+                attempted[key] = time.time()  # still listed: keep remembering it
+                if key in shipping_short and not buy_blocker(deal, self.state):
+                    pool.append(deal)  # may still bundle with a new match
+                continue
+            problem = buy_blocker(deal, self.state)
+            if problem:
+                self.finish(deal, f"skipped: {problem}")
+            else:
+                new.append(deal)
+        new.sort(key=reference_cents, reverse=True)  # most valuable first
+        waiting = 0
+        try:
+            for deal in new:
+                problem = buy_blocker(deal, self.state)  # an earlier buy may fill it
+                if problem:
+                    self.finish(deal, f"skipped: {problem}")
+                elif not could_pass_alone(deal, self.state) or self.try_alone(deal):
+                    pool.append(deal)
+            if any(self.key(d) not in attempted for d in pool):
+                self.try_bundle(pool)
+        except BuyLookupLimit:
+            waiting = sum(self.key(d) not in attempted for d in new)
+        save_buy_state(self.state)
+        if waiting:
+            log(f"  {waiting} buy list match(es) waiting for the next check (optimizer limit)")
+        return waiting
+
+
+def process_buy_list(deals: list) -> tuple[list, int]:
+    """Try each new buy list match, alone or bundled with others from one seller.
+
+    Returns (the deals to post, with buy_status set; how many matches wait for
+    the next check because the optimizer limit was reached).
+    """
+    run = BuyRun()
+    waiting = run.run(deals)
+    return run.tried, waiting
 
 
 # ─── ALERTS ───────────────────────────────────────────────────────────────────
@@ -839,7 +1021,8 @@ def discord_embed(deal: dict) -> dict:
         )
     if "buy_status" in deal:
         lines.append(f"🛒 Buy list: **{deal['buy_status']}**")
-    color = {"bought": 0xF1C40F, "buy_now": 0x9B59B6}.get(buy_action(deal), 0x2ECC71)
+    colors = {"bought": 0xF1C40F, "buy_now": 0x9B59B6}
+    color = colors.get(buy_action(deal) or "", 0x2ECC71)
     return {
         "title": card_label(deal)[:256],
         "url": deal["url"],
@@ -849,13 +1032,18 @@ def discord_embed(deal: dict) -> dict:
 
 
 def buy_action(deal: dict) -> str | None:
-    """Return 'bought' or 'buy_now' for buy list results that need attention."""
+    """Return 'bought' or 'buy_now' for buy list results worth posting."""
     status = deal.get("buy_status", "")
     if status.startswith("BOUGHT"):
         return "bought"
     if status.startswith(BUY_NOW):
         return "buy_now"
     return None
+
+
+def is_urgent(deal: dict) -> bool:
+    """True for buy list results to ping about: a match to buy, or a purchase."""
+    return buy_action(deal) in ("bought", "buy_now")
 
 
 def discord_mention() -> str:
@@ -907,8 +1095,8 @@ def post_alerts_to_discord(deals: list) -> list:
 
     Returns the deals delivered.
     """
-    urgent = [deal for deal in deals if buy_action(deal)]
-    others = [deal for deal in deals if not buy_action(deal)]
+    urgent = [deal for deal in deals if is_urgent(deal)]
+    others = [deal for deal in deals if not is_urgent(deal)]
     delivered = []
     if urgent:
         actions = {buy_action(deal) for deal in urgent}
@@ -965,17 +1153,20 @@ def check_for_deals(etag: str | None, state: dict) -> str | None:
         deals = validate_with_tcgplayer(deals)
         if CHECK_TCGPLAYER:
             log(f"  {len(deals)} validated against TCGPlayer")
-    tried = process_buy_list(deals) if deals and buy_list else []
+    tried, waiting = process_buy_list(deals) if deals and buy_list else ([], 0)
+    if waiting:
+        new_etag = None  # rescan next check even if the export hasn't changed
 
     now = time.time()
     new_deals = []
     for deal in deals:
         if deal_key(deal) in state:
             state[deal_key(deal)] = now  # still listed: keep remembering it
-        else:
+        elif not deal["buy_entry"]:
             new_deals.append(deal)
-    # Buy list results are always reported, even for deals alerted before.
-    new_deals += [d for d in tried if all(d is not n for n in new_deals)]
+    # Buy list cards are only posted when they meet their limit with shipping
+    # (alone or bundled with others from one seller), even if posted before.
+    new_deals += [d for d in tried if buy_action(d)]
     new_deals.sort(
         key=lambda d: (
             "buy_status" in d,

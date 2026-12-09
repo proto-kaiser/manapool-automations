@@ -134,11 +134,19 @@ sudo docker build -t manapool-deals -f Dockerfile.deals .
    When a card matches, the optimizer finds the cheapest English listings of
    that printing. It only counts if the price **with shipping and the 4.2%
    buyer fee** is still `min_discount_pct` below the lowest of market, recent
-   sales and TCGPlayer (and under `max_price`). A match is posted to Discord
-   in its own purple **BUY NOW by card** message, pinging
-   `DISCORD_BUY_MENTION`, with the estimated total. Open the link and check
-   out by card on ManaPool. Each listing is posted once. Keep the entry on
-   the list until you've bought what you want, then remove it.
+   sales and TCGPlayer (and under `max_price`). Cards that only fail because
+   of shipping are tried **together**: if one seller has several of your
+   matches and the order as a whole meets every card's limit, they're posted
+   as one bundle to buy together. A match is posted to Discord in its own
+   purple **BUY NOW by card** message, pinging `DISCORD_BUY_MENTION`, with
+   the estimated total. Open the link and check out by card on ManaPool.
+
+   Buy list cards that don't meet their limit are **never posted**, only
+   noted in the container logs. Each listing is checked once. The optimizer
+   is rate limited, so at most `DEAL_BUY_MAX_LOOKUPS` matches are priced per
+   check and the rest wait for the next one; matches that obviously can't
+   cover shipping are skipped without using a lookup. Keep an entry on the
+   list until you've bought what you want, then remove it.
 
    **Automatic buying (store credit only).** The ManaPool API can only pay
    with store credit, not a card. With `DEAL_AUTOBUY=true`, matches are bought
@@ -151,6 +159,7 @@ sudo docker build -t manapool-deals -f Dockerfile.deals .
 | `MANAPOOL_API_KEY`, `MANAPOOL_EMAIL` | Needed to price matches (same as above)                    |
 | `DISCORD_BUY_MENTION`    | Who to ping for buy list matches: your Discord user ID (a number), or `@here`, or `<@&ROLE_ID>` (blank = no ping) |
 | `DEAL_AUTOBUY`           | `false` (post matches to buy by card). `true` buys with store credit   |
+| `DEAL_BUY_MAX_LOOKUPS`   | `5` (most optimizer lookups per check; the optimizer is rate limited)  |
 | `DEAL_AUTOBUY_MAX_ORDER` | `25` (autobuy only: most dollars one order may cost, tax included; `0` = no limit) |
 | `DEAL_AUTOBUY_MAX_DAILY` | `100` (autobuy only: most dollars spent in any 24 hours; `0` = no limit) |
 | `BUYER_NAME`, `BUYER_ADDRESS_LINE1`, `BUYER_ADDRESS_LINE2`, `BUYER_CITY`, `BUYER_STATE`, `BUYER_POSTAL_CODE`, `BUYER_COUNTRY` | Autobuy only: shipping and billing address (country `US` or `CA`; line 2 optional) |

@@ -101,6 +101,7 @@ sudo docker build -t manapool-deals -f Dockerfile.deals .
 | `DEAL_MIN_RECENT_SALES`  | `3` (sales needed to confirm a deal; `0` turns the check off)          |
 | `DEAL_SALES_WINDOW_DAYS` | `90` (only count sales from the last N days)                           |
 | `DEAL_MAX_ALERTS`        | `50` (max new deals per check, rest come next check; `0` = no limit)   |
+| `DEAL_REALERT_DROP_PCT`  | `15` (re-alert a card only after its price drops this % below the last alert) |
 
    To create a Discord webhook, open **Server Settings → Integrations →
    Webhooks → New Webhook** in Discord, pick a channel, and click

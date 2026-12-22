@@ -27,6 +27,10 @@ Environment variables (set in Portainer):
   DEAL_MAX_ALERTS        — maximum new deals to report per check; the rest are
                            reported on the next check. 0 for no limit
                            (default: 50)
+  DEAL_REALERT_DROP_PCT  — a card already alerted is only alerted again once its
+                           price drops at least this % below the last alerted
+                           price, so sellers undercutting each other by a cent
+                           don't re-alert (default: 15)
   DEAL_CHECK_TCGPLAYER   — cross-reference against TCGPlayer prices via Scryfall
                            to validate deals (default: true). Set to false to skip.
                            Etched foils are always priced against TCGPlayer, since
@@ -89,6 +93,7 @@ INCLUDE_FOILS = env_flag("DEAL_INCLUDE_FOILS", "true")
 MIN_RECENT_SALES = int(os.environ.get("DEAL_MIN_RECENT_SALES") or "3")
 SALES_WINDOW_DAYS = int(os.environ.get("DEAL_SALES_WINDOW_DAYS") or "90")
 MAX_ALERTS = int(os.environ.get("DEAL_MAX_ALERTS") or "50")
+REALERT_DROP_PCT = float(os.environ.get("DEAL_REALERT_DROP_PCT") or "15")
 CHECK_TCGPLAYER = env_flag("DEAL_CHECK_TCGPLAYER", "true")
 DISCORD_WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
 DISCORD_BUY_MENTION = os.environ.get("DISCORD_BUY_MENTION", "").strip()
@@ -180,8 +185,18 @@ def discount_pct(price: float, reference: float) -> float:
 
 
 def deal_key(deal: dict) -> str:
-    """Identify a deal by card, finish and price so each listing alerts once."""
+    """Identify a deal by card, finish and price (used for buy attempts)."""
     return f"{deal['card_id']}:{deal['finish_id']}:{deal['price_cents']}"
+
+
+def alert_key(deal: dict) -> str:
+    """Identify a deal for alerting by card, finish and condition, ignoring price."""
+    return f"{deal['card_id']}:{deal['finish_id']}:{deal['condition']}"
+
+
+def should_realert(deal: dict, alerted: dict) -> bool:
+    """True when the price has dropped far enough below the last alerted price."""
+    return discount_pct(deal["price_cents"], alerted["price"]) >= REALERT_DROP_PCT
 
 
 def finish_label(deal: dict) -> str:
@@ -205,21 +220,37 @@ def card_label(deal: dict) -> str:
 
 
 def load_state() -> dict:
-    """Load {deal key: last-seen epoch seconds} for deals already alerted."""
+    """Load {alert key: {"seen": epoch seconds, "price": cents}} for alerted deals.
+
+    "price" is the price last alerted. Older files keyed by card:finish:price
+    are converted, keeping the lowest price alerted per card and finish.
+    """
     path = Path(STATE_FILE)
     path.parent.mkdir(parents=True, exist_ok=True)
-    if path.exists():
-        try:
-            return json.loads(path.read_text(encoding="utf-8"))
-        except ValueError as e:
-            log(f"⚠ Ignoring unreadable {STATE_FILE}: {e}")
-    return {}
+    if not path.exists():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except ValueError as e:
+        log(f"⚠ Ignoring unreadable {STATE_FILE}: {e}")
+        return {}
+    state = {}
+    for key, value in raw.items():
+        if isinstance(value, dict):
+            state[key] = value
+            continue
+        card_id, finish_id, price = key.rsplit(":", 2)
+        new_key = f"{card_id}:{finish_id}:{CONDITION}"
+        old = state.get(new_key)
+        if not old or int(price) < old["price"]:
+            state[new_key] = {"seen": max(value, old["seen"] if old else 0), "price": int(price)}
+    return state
 
 
 def save_state(state: dict):
     """Persist alerted deals, forgetting any not seen within the TTL."""
     cutoff = time.time() - STATE_TTL_SECONDS
-    for key in [k for k, last_seen in state.items() if last_seen < cutoff]:
+    for key in [k for k, alerted in state.items() if alerted["seen"] < cutoff]:
         del state[key]
     Path(STATE_FILE).write_text(json.dumps(state), encoding="utf-8")
 
@@ -1126,7 +1157,7 @@ def send_alerts(deals: list, state: dict) -> bool:
     delivered = post_alerts_to_discord(deals) if DISCORD_WEBHOOK_URL else deals
     now = time.time()
     for deal in delivered:
-        state[deal_key(deal)] = now
+        state[alert_key(deal)] = {"seen": now, "price": deal["price_cents"]}
     return len(delivered) == len(deals)
 
 
@@ -1159,11 +1190,19 @@ def check_for_deals(etag: str | None, state: dict) -> str | None:
 
     now = time.time()
     new_deals = []
+    repeats = 0
     for deal in deals:
-        if deal_key(deal) in state:
-            state[deal_key(deal)] = now  # still listed: keep remembering it
-        elif not deal["buy_entry"]:
-            new_deals.append(deal)
+        if deal["buy_entry"]:
+            continue
+        alerted = state.get(alert_key(deal))
+        if alerted:
+            alerted["seen"] = now  # still listed: keep remembering it
+            if not should_realert(deal, alerted):
+                repeats += 1
+                continue
+        new_deals.append(deal)
+    if repeats:
+        log(f"  {repeats} already-alerted deal(s) skipped (not {REALERT_DROP_PCT:g}% cheaper)")
     # Buy list cards are only posted when they meet their limit with shipping
     # (alone or bundled with others from one seller), even if posted before.
     new_deals += [d for d in tried if buy_action(d)]
@@ -1199,6 +1238,7 @@ def main():
     log("  ManaPool Deal Finder")
     log(f"  Discount : ≥{MIN_DISCOUNT_PCT:g}% below market")
     log(f"  Min mkt  : {dollars(MIN_MARKET_CENTS)}")
+    log(f"  Re-alert : after a ≥{REALERT_DROP_PCT:g}% further price drop")
     log(f"  Cards    : {CONDITION_LABEL}, {finishes}")
     log(f"  Sales    : {sales_rule}")
     log(f"  Alerts   : {'Discord + logs' if DISCORD_WEBHOOK_URL else 'logs only'}")

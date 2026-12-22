@@ -128,6 +128,8 @@ STATE_FILE = "/data/deal_alerts.json"  # persisted via Docker volume
 BUY_STATE_FILE = "/data/buy_list_state.json"  # buy attempts and purchases made
 STATE_TTL_SECONDS = 7 * 24 * 3600  # forget alerted deals not seen for a week
 PRODUCT_LOOKUP_BATCH = 100  # max IDs per /products/singles request
+SCRYFALL_BATCH = 75  # max cards per Scryfall /cards/collection request
+SCRYFALL_REQUEST_GAP = 0.5  # seconds between Scryfall requests (it asks for a gap)
 DISCORD_MAX_EMBEDS = 10  # max embeds per Discord message
 
 # Export price column, sale conditions that count, and display label per condition.
@@ -445,13 +447,16 @@ def validate_with_tcgplayer(deals: list) -> list:
     TCGPlayer's etched price becomes their market price. Other deals are only
     checked when CHECK_TCGPLAYER is on.
     """
+    cards = fetch_scryfall_cards(
+        [deal for deal in deals if CHECK_TCGPLAYER or deal["finish_id"] == "EF"]
+    )
     validated = []
     for deal in deals:
         etched = deal["finish_id"] == "EF"
         if not CHECK_TCGPLAYER and not etched:
             validated.append(deal)
             continue
-        tcgplayer_cents = fetch_tcgplayer_price(deal)
+        tcgplayer_cents = tcgplayer_price(deal, cards)
         if not tcgplayer_cents:
             continue
         checked = {
@@ -465,35 +470,67 @@ def validate_with_tcgplayer(deals: list) -> list:
     return validated
 
 
-def fetch_tcgplayer_price(deal: dict) -> int | None:
-    """Fetch TCGPlayer's market price (in cents) for the deal's card and finish.
+def scryfall_key(deal: dict):
+    """Return how a deal's printing is identified on Scryfall: its Scryfall ID,
+    or (set code, collector number) for cards without one."""
+    return deal["scryfall_id"] or (deal["set_code"].lower(), deal["number"])
 
-    Looks up the exact printing on Scryfall and only trusts its price if it
-    comes from the TCGPlayer product ManaPool prices the card against.
-    TCGPlayer lists each special foil (surge, galaxy, ...) as its own product,
-    so this keeps the foil type matched. Returns None if not found or on error.
+
+def fetch_scryfall_cards(deals: list) -> dict:
+    """Look up the deals' printings on Scryfall in batches, keyed by scryfall_key.
+
+    A failed batch is logged and its deals are left out, so they are skipped.
     """
+    identifiers = []
+    for key in dict.fromkeys(scryfall_key(deal) for deal in deals):
+        if isinstance(key, str):
+            identifiers.append({"id": key})
+        # Scryfall rejects a whole batch over one collector number outside 1-10
+        # characters (ManaPool has some, e.g. on double-faced tokens); no card
+        # on Scryfall has one, so leave those out.
+        elif 1 <= len(key[1]) <= 10:
+            identifiers.append({"set": key[0], "collector_number": key[1]})
+    cards = {}
+    for start in range(0, len(identifiers), SCRYFALL_BATCH):
+        if start:
+            time.sleep(SCRYFALL_REQUEST_GAP)
+        batch = identifiers[start : start + SCRYFALL_BATCH]
+        try:
+            resp = requests.post(
+                f"{SCRYFALL_BASE}/cards/collection",
+                headers={**HTTP_HEADERS, "Accept": "application/json"},
+                json={"identifiers": batch},
+                timeout=30,
+            )
+            resp.raise_for_status()
+            found = resp.json().get("data", [])
+        except (requests.exceptions.RequestException, ValueError) as e:
+            log(f"  ⚠ Scryfall lookup failed for {len(batch)} card(s), skipping them: {e}")
+            continue
+        for card in found:
+            cards[card.get("id")] = card
+            cards[(card.get("set", ""), card.get("collector_number", ""))] = card
+    return cards
+
+
+def tcgplayer_price(deal: dict, cards: dict) -> int | None:
+    """Return TCGPlayer's market price (in cents) for the deal's card and finish.
+
+    Only trusts the Scryfall price if it comes from the TCGPlayer product
+    ManaPool prices the card against. TCGPlayer lists each special foil (surge,
+    galaxy, ...) as its own product, so this keeps the foil type matched.
+    Returns None if the card or its price wasn't found.
+    """
+    card = cards.get(scryfall_key(deal))
+    if not card:
+        return None
+    product_id = deal["tcgplayer_product_id"]
+    if product_id and str(card.get("tcgplayer_id")) != product_id:
+        return None
     try:
-        # The set/number fallback is for cards without a Scryfall ID.
-        card_path = (
-            deal["scryfall_id"] or f"{deal['set_code'].lower()}/{deal['number']}"
-        )
-        resp = requests.get(
-            f"{SCRYFALL_BASE}/cards/{card_path}",
-            headers=HTTP_HEADERS,
-            timeout=10,
-        )
-        resp.raise_for_status()
-        card = resp.json()
-        product_id = deal["tcgplayer_product_id"]
-        if product_id and str(card.get("tcgplayer_id")) != product_id:
-            return None
-        price_str = card.get("prices", {}).get(SCRYFALL_PRICE_KEYS[deal["finish_id"]])
-        if price_str:
-            return round(float(price_str) * 100)
-    except (requests.exceptions.RequestException, ValueError, KeyError):
-        pass
-    return None
+        return round(float(card["prices"][SCRYFALL_PRICE_KEYS[deal["finish_id"]]]) * 100)
+    except (KeyError, TypeError, ValueError):
+        return None
 
 
 # ─── BUY LIST ─────────────────────────────────────────────────────────────────
@@ -1220,27 +1257,27 @@ def send_alerts(deals: list, state: dict) -> bool:
     return len(delivered) == len(deals)
 
 
-def unalerted_deals(deals: list, state: dict) -> list:
-    """Return the non-buy-list deals not yet alerted, or now far enough cheaper.
+def drop_alerted(deals: list, state: dict) -> list:
+    """Drop candidates already alerted that haven't got far enough cheaper since.
 
-    Marks already-alerted deals that are still listed as seen.
+    Runs before the sales and TCGPlayer lookups so repeats cost no requests.
+    Buy list deals are kept: the buy list decides whether to post those.
+    Marks already-alerted deals that are still listed below market as seen.
     """
     now = time.time()
-    new_deals = []
+    kept = []
     repeats = 0
     for deal in deals:
-        if deal["buy_entry"]:
-            continue
-        alerted = state.get(alert_key(deal))
+        alerted = None if deal["buy_entry"] else state.get(alert_key(deal))
         if alerted:
             alerted["seen"] = now  # still listed: keep remembering it
             if not should_realert(deal, alerted):
                 repeats += 1
                 continue
-        new_deals.append(deal)
+        kept.append(deal)
     if repeats:
-        log(f"  {repeats} already-alerted deal(s) skipped (not {REALERT_DROP_PCT:g}% cheaper)")
-    return new_deals
+        log(f"  {repeats} already alerted, skipped (not {REALERT_DROP_PCT:g}% cheaper since)")
+    return kept
 
 
 # ─── MAIN LOOP ────────────────────────────────────────────────────────────────
@@ -1258,6 +1295,7 @@ def check_for_deals(etag: str | None, state: dict) -> str | None:
     if deals is None:
         log("  Price export unchanged since last check.")
         return etag
+    deals = drop_alerted(deals, state)
     if deals and (MIN_RECENT_SALES > 0 or CHECK_LATEST_SALE):
         deals = confirm_with_sales(deals)
         log(f"  {len(deals)} confirmed by recent sales")
@@ -1270,7 +1308,7 @@ def check_for_deals(etag: str | None, state: dict) -> str | None:
     if waiting:
         new_etag = None  # rescan next check even if the export hasn't changed
 
-    new_deals = unalerted_deals(deals, state)
+    new_deals = [deal for deal in deals if not deal["buy_entry"]]
     # Buy list cards are only posted when they meet their limit with shipping
     # (alone or bundled with others from one seller), even if posted before.
     new_deals += [d for d in tried if buy_action(d)]

@@ -24,10 +24,10 @@ Environment variables (set in Portainer):
   DEAL_MIN_RECENT_SALES  — recent sales needed to confirm a deal; cards with
                            fewer are skipped. 0 disables the check (default: 3)
   DEAL_SALES_WINDOW_DAYS — only count sales from the last N days (default: 90)
-  DEAL_CHECK_LATEST_SALE — also require the minimum discount below the latest
-                           day's sales, so a card whose price is falling isn't
-                           taken for a deal. Cards with no sales in the window
-                           pass. Works even with DEAL_MIN_RECENT_SALES=0
+  DEAL_CHECK_LATEST_SALE — warn in the alert when a deal isn't the minimum
+                           discount below the latest day's sales, as its price
+                           may be falling (buy list matches are skipped
+                           instead). Works even with DEAL_MIN_RECENT_SALES=0
                            (default: true)
   DEAL_MAX_ALERTS        — maximum new deals to report per check; the rest are
                            reported on the next check. 0 for no limit
@@ -409,9 +409,13 @@ def confirm_with_sales(candidates: list) -> list:
 
     With DEAL_MIN_RECENT_SALES, a deal needs that many sales in the window and
     must be far enough below their median: this filters out cards whose market
-    price is stale. With DEAL_CHECK_LATEST_SALE, it must also be far enough
-    below the latest day's sales: a median lags behind a falling price, while
-    the latest sale shows it straight away.
+    price is stale.
+
+    With DEAL_CHECK_LATEST_SALE, a deal that isn't far enough below the latest
+    day's sales is marked price_falling: a median lags behind a falling price,
+    while the latest sale shows it straight away. Those are still alerted, with
+    a warning, since a copy of a mistakenly priced listing selling looks the
+    same; buy list matches are skipped instead, as they may be bought unchecked.
     """
     since = (datetime.now(timezone.utc) - timedelta(days=SALES_WINDOW_DAYS)).strftime(
         "%Y-%m-%d"
@@ -426,14 +430,17 @@ def confirm_with_sales(candidates: list) -> list:
                 continue
             checked["sales_count"] = len(sales)
             checked["sales_median_cents"] = statistics.median(p for _, p in sales)
+            if discount_pct(deal["price_cents"], checked["sales_median_cents"]) < deal["min_pct"]:
+                continue
         if CHECK_LATEST_SALE and sales:
             checked["latest_sale_day"], checked["latest_sale_cents"] = latest_sale(sales)
-        if all(
-            discount_pct(deal["price_cents"], checked[key]) >= deal["min_pct"]
-            for key in ("sales_median_cents", "latest_sale_cents")
-            if key in checked
-        ):
-            confirmed.append(checked)
+            checked["price_falling"] = (
+                discount_pct(deal["price_cents"], checked["latest_sale_cents"])
+                < deal["min_pct"]
+            )
+            if checked["price_falling"] and deal["buy_entry"]:
+                continue
+        confirmed.append(checked)
     return confirmed
 
 
@@ -1114,6 +1121,8 @@ def describe(deal: dict) -> str:
             f" (latest sale {deal['latest_sale_day']}: "
             f"{dollars(deal['latest_sale_cents'])})"
         )
+        if deal["price_falling"]:
+            text += " ⚠ price may be falling"
     if "tcgplayer_cents" in deal:
         text += (
             f" — {discount_pct(deal['price_cents'], deal['tcgplayer_cents']):.0f}% below TCGPlayer "
@@ -1137,9 +1146,12 @@ def discord_embed(deal: dict) -> dict:
             f"{dollars(deal['sales_median_cents'])}"
         )
     if "latest_sale_cents" in deal:
-        lines.append(
+        latest = (
             f"Latest sale ({deal['latest_sale_day']}): "
             f"{dollars(deal['latest_sale_cents'])}"
+        )
+        lines.append(
+            f"⚠ **{latest} — price may be falling**" if deal["price_falling"] else latest
         )
     if "tcgplayer_cents" in deal:
         discount = discount_pct(deal["price_cents"], deal["tcgplayer_cents"])
@@ -1149,7 +1161,9 @@ def discord_embed(deal: dict) -> dict:
     if "buy_status" in deal:
         lines.append(f"🛒 Buy list: **{deal['buy_status']}**")
     colors = {"bought": 0xF1C40F, "buy_now": 0x9B59B6}
-    color = colors.get(buy_action(deal) or "", 0x2ECC71)
+    # Orange for a possibly falling price, green for other deals.
+    default = 0xE67E22 if deal.get("price_falling") else 0x2ECC71
+    color = colors.get(buy_action(deal) or "", default)
     return {
         "title": card_label(deal)[:256],
         "url": deal["url"],
@@ -1298,7 +1312,8 @@ def check_for_deals(etag: str | None, state: dict) -> str | None:
     deals = drop_alerted(deals, state)
     if deals and (MIN_RECENT_SALES > 0 or CHECK_LATEST_SALE):
         deals = confirm_with_sales(deals)
-        log(f"  {len(deals)} confirmed by recent sales")
+        falling = sum(bool(deal.get("price_falling")) for deal in deals)
+        log(f"  {len(deals)} left after the recent sales check, {falling} possibly falling")
     # Validate against TCGPlayer if enabled (etched foils always), regardless of sales check
     if deals:
         deals = validate_with_tcgplayer(deals)
@@ -1315,6 +1330,7 @@ def check_for_deals(etag: str | None, state: dict) -> str | None:
     new_deals.sort(
         key=lambda d: (
             "buy_status" in d,
+            not d.get("price_falling"),  # possibly falling prices last
             discount_pct(d["price_cents"], d["market_cents"]),
         ),
         reverse=True,
@@ -1350,7 +1366,7 @@ def main():
     log(
         "  Latest   : "
         + (
-            f"≥{MIN_DISCOUNT_PCT:g}% below the latest day's sales"
+            f"warn when not ≥{MIN_DISCOUNT_PCT:g}% below the latest day's sales"
             if CHECK_LATEST_SALE
             else "not checked"
         )

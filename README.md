@@ -82,10 +82,13 @@ sudo docker build -t manapool-deals -f Dockerfile.deals .
    A card counts as a deal when its cheapest English listing (in the chosen
    condition) is at least `DEAL_MIN_DISCOUNT_PCT` below both ManaPool's market
    price and the median of its recent ManaPool sales. The sales check filters
-   out cards whose market price is stale. It must also be that far below the
-   latest day's sales, so a card whose price is crashing isn't taken for a
-   deal (a median lags behind a falling price). Each card is reported once,
-   and again only if its price drops another `DEAL_REALERT_DROP_PCT`.
+   out cards whose market price is stale. A deal that isn't also that far
+   below the latest day's sales is still posted, in orange with a "price may
+   be falling" warning: a median lags behind a crashing price, but the latest
+   sale shows it straight away. (It is only a warning because a copy of a
+   mistakenly priced listing selling looks the same. Buy list matches are
+   skipped instead.) Each card is reported once, and again only if its price
+   drops another `DEAL_REALERT_DROP_PCT`.
 
    Prices are only compared within the same finish and foil type. Special
    foils (surge, galaxy, etc.) are separate cards on ManaPool, and TCGPlayer
@@ -103,7 +106,7 @@ sudo docker build -t manapool-deals -f Dockerfile.deals .
 | `DEAL_INCLUDE_FOILS`     | `true` (also check foil and etched foil prices)                        |
 | `DEAL_MIN_RECENT_SALES`  | `3` (sales needed to confirm a deal; `0` turns the check off)          |
 | `DEAL_SALES_WINDOW_DAYS` | `90` (only count sales from the last N days)                           |
-| `DEAL_CHECK_LATEST_SALE` | `true` (deal must also be below the latest day's sales, so falling prices aren't flagged; works even with `DEAL_MIN_RECENT_SALES=0`) |
+| `DEAL_CHECK_LATEST_SALE` | `true` (warn when a deal isn't also below the latest day's sales, as its price may be falling; works even with `DEAL_MIN_RECENT_SALES=0`) |
 | `DEAL_MAX_ALERTS`        | `50` (max new deals per check, rest come next check; `0` = no limit)   |
 | `DEAL_REALERT_DROP_PCT`  | `15` (re-alert a card only after its price drops this % below the last alert) |
 

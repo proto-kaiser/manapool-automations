@@ -1006,6 +1006,19 @@ class BuyRun:
         if deal.get("buy_status"):
             self.tried.append(deal)
 
+    def set_aside(self, deal: dict):
+        """Remember a deal as over its limit alone, to try in bundles.
+
+        Recorded straight away rather than when the bundle search ends: that
+        search can be cut short by the lookup limit, and a deal not recorded
+        would be priced again on every check, using up the lookups each time.
+        """
+        key = self.key(deal)
+        now = time.time()
+        self.state["attempted"][key] = now
+        self.state.setdefault("shipping_short", {})[key] = now
+        log(f"  🛒 {card_label(deal)}: over the limit alone with shipping — trying bundles")
+
     def try_alone(self, deal: dict) -> bool:
         """Price and act on one deal. Returns True if it only failed on shipping."""
         try:
@@ -1079,8 +1092,10 @@ class BuyRun:
                 if problem:
                     self.finish(deal, f"skipped: {problem}")
                 elif not could_pass_alone(deal, self.state) or self.try_alone(deal):
+                    self.set_aside(deal)
                     pool.append(deal)
-            if any(self.key(d) not in attempted for d in pool):
+            # A bundle is only worth searching for when a new match joins the pool.
+            if any(deal in new for deal in pool):
                 self.try_bundle(pool)
         except BuyLookupLimit:
             waiting = sum(self.key(d) not in attempted for d in new)

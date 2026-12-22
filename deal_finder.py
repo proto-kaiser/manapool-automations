@@ -1161,6 +1161,29 @@ def send_alerts(deals: list, state: dict) -> bool:
     return len(delivered) == len(deals)
 
 
+def unalerted_deals(deals: list, state: dict) -> list:
+    """Return the non-buy-list deals not yet alerted, or now far enough cheaper.
+
+    Marks already-alerted deals that are still listed as seen.
+    """
+    now = time.time()
+    new_deals = []
+    repeats = 0
+    for deal in deals:
+        if deal["buy_entry"]:
+            continue
+        alerted = state.get(alert_key(deal))
+        if alerted:
+            alerted["seen"] = now  # still listed: keep remembering it
+            if not should_realert(deal, alerted):
+                repeats += 1
+                continue
+        new_deals.append(deal)
+    if repeats:
+        log(f"  {repeats} already-alerted deal(s) skipped (not {REALERT_DROP_PCT:g}% cheaper)")
+    return new_deals
+
+
 # ─── MAIN LOOP ────────────────────────────────────────────────────────────────
 
 
@@ -1188,21 +1211,7 @@ def check_for_deals(etag: str | None, state: dict) -> str | None:
     if waiting:
         new_etag = None  # rescan next check even if the export hasn't changed
 
-    now = time.time()
-    new_deals = []
-    repeats = 0
-    for deal in deals:
-        if deal["buy_entry"]:
-            continue
-        alerted = state.get(alert_key(deal))
-        if alerted:
-            alerted["seen"] = now  # still listed: keep remembering it
-            if not should_realert(deal, alerted):
-                repeats += 1
-                continue
-        new_deals.append(deal)
-    if repeats:
-        log(f"  {repeats} already-alerted deal(s) skipped (not {REALERT_DROP_PCT:g}% cheaper)")
+    new_deals = unalerted_deals(deals, state)
     # Buy list cards are only posted when they meet their limit with shipping
     # (alone or bundled with others from one seller), even if posted before.
     new_deals += [d for d in tried if buy_action(d)]

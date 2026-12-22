@@ -24,6 +24,11 @@ Environment variables (set in Portainer):
   DEAL_MIN_RECENT_SALES  — recent sales needed to confirm a deal; cards with
                            fewer are skipped. 0 disables the check (default: 3)
   DEAL_SALES_WINDOW_DAYS — only count sales from the last N days (default: 90)
+  DEAL_CHECK_LATEST_SALE — also require the minimum discount below the latest
+                           day's sales, so a card whose price is falling isn't
+                           taken for a deal. Cards with no sales in the window
+                           pass. Works even with DEAL_MIN_RECENT_SALES=0
+                           (default: true)
   DEAL_MAX_ALERTS        — maximum new deals to report per check; the rest are
                            reported on the next check. 0 for no limit
                            (default: 50)
@@ -92,6 +97,7 @@ CONDITION = (os.environ.get("DEAL_CONDITION") or "NM").strip().upper()
 INCLUDE_FOILS = env_flag("DEAL_INCLUDE_FOILS", "true")
 MIN_RECENT_SALES = int(os.environ.get("DEAL_MIN_RECENT_SALES") or "3")
 SALES_WINDOW_DAYS = int(os.environ.get("DEAL_SALES_WINDOW_DAYS") or "90")
+CHECK_LATEST_SALE = env_flag("DEAL_CHECK_LATEST_SALE", "true")
 MAX_ALERTS = int(os.environ.get("DEAL_MAX_ALERTS") or "50")
 REALERT_DROP_PCT = float(os.environ.get("DEAL_REALERT_DROP_PCT") or "15")
 CHECK_TCGPLAYER = env_flag("DEAL_CHECK_TCGPLAYER", "true")
@@ -219,6 +225,23 @@ def card_label(deal: dict) -> str:
     return f"{label} {finish}" if finish else label
 
 
+def write_json(path: str, data, indent: int | None = None):
+    """Write JSON to a temporary file, then swap it into place.
+
+    The swap is atomic, so a crash or restart mid-write leaves the previous
+    file intact instead of a half-written one that would be ignored as
+    unreadable (losing alerted deals or, worse, the purchases the daily
+    spending limit counts).
+    """
+    target = Path(path)
+    tmp = target.with_name(target.name + ".tmp")
+    with tmp.open("w", encoding="utf-8") as f:
+        json.dump(data, f, indent=indent)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, target)
+
+
 def load_state() -> dict:
     """Load {alert key: {"seen": epoch seconds, "price": cents}} for alerted deals.
 
@@ -252,7 +275,7 @@ def save_state(state: dict):
     cutoff = time.time() - STATE_TTL_SECONDS
     for key in [k for k, alerted in state.items() if alerted["seen"] < cutoff]:
         del state[key]
-    Path(STATE_FILE).write_text(json.dumps(state), encoding="utf-8")
+    write_json(STATE_FILE, state)
 
 
 # ─── DEAL DETECTION ───────────────────────────────────────────────────────────
@@ -356,11 +379,12 @@ def fetch_products(card_ids: list) -> dict:
     return products
 
 
-def recent_sale_prices(product: dict, deal: dict, since: str) -> list:
-    """Return sale prices for the deal's finish and condition(s) since a YYYY-MM-DD date."""
+def recent_sales(product: dict, deal: dict, since: str) -> list:
+    """Return (YYYY-MM-DD, price) for each sale of the deal's finish and condition(s)
+    since a YYYY-MM-DD date."""
     conditions = CONDITION_RULES[deal["condition"]][1]
     return [
-        sale["price"]
+        (sale.get("created_at", "")[:10], sale["price"])
         for variant in product.get("variants", [])
         if variant.get("finish_id") == deal["finish_id"]
         and variant.get("condition_id") in conditions
@@ -369,10 +393,23 @@ def recent_sale_prices(product: dict, deal: dict, since: str) -> list:
     ]
 
 
-def confirm_with_sales(candidates: list) -> list:
-    """Keep candidates that are also far enough below their median recent sale.
+def latest_sale(sales: list) -> tuple[str, float]:
+    """Return the latest day with sales and the median price sold that day.
 
-    This filters out cards whose market price is stale, e.g. after a price drop.
+    Sales only carry a date, so the order of one day's sales is unknown.
+    """
+    day = max(sold_on for sold_on, _ in sales)
+    return day, statistics.median(price for sold_on, price in sales if sold_on == day)
+
+
+def confirm_with_sales(candidates: list) -> list:
+    """Keep candidates that are also far enough below their recent sales.
+
+    With DEAL_MIN_RECENT_SALES, a deal needs that many sales in the window and
+    must be far enough below their median: this filters out cards whose market
+    price is stale. With DEAL_CHECK_LATEST_SALE, it must also be far enough
+    below the latest day's sales: a median lags behind a falling price, while
+    the latest sale shows it straight away.
     """
     since = (datetime.now(timezone.utc) - timedelta(days=SALES_WINDOW_DAYS)).strftime(
         "%Y-%m-%d"
@@ -380,14 +417,21 @@ def confirm_with_sales(candidates: list) -> list:
     products = fetch_products(sorted({deal["card_id"] for deal in candidates}))
     confirmed = []
     for deal in candidates:
-        sales = recent_sale_prices(products.get(deal["card_id"], {}), deal, since)
-        if len(sales) < MIN_RECENT_SALES:
-            continue
-        median = statistics.median(sales)
-        if discount_pct(deal["price_cents"], median) >= deal["min_pct"]:
-            confirmed.append(
-                {**deal, "sales_count": len(sales), "sales_median_cents": median}
-            )
+        sales = recent_sales(products.get(deal["card_id"], {}), deal, since)
+        checked = dict(deal)
+        if MIN_RECENT_SALES > 0:
+            if len(sales) < MIN_RECENT_SALES:
+                continue
+            checked["sales_count"] = len(sales)
+            checked["sales_median_cents"] = statistics.median(p for _, p in sales)
+        if CHECK_LATEST_SALE and sales:
+            checked["latest_sale_day"], checked["latest_sale_cents"] = latest_sale(sales)
+        if all(
+            discount_pct(deal["price_cents"], checked[key]) >= deal["min_pct"]
+            for key in ("sales_median_cents", "latest_sale_cents")
+            if key in checked
+        ):
+            confirmed.append(checked)
     return confirmed
 
 
@@ -542,7 +586,12 @@ def reference_cents(deal: dict) -> float:
     """Return the lowest price a deal was checked against, the strictest one."""
     return min(
         deal[key]
-        for key in ("market_cents", "sales_median_cents", "tcgplayer_cents")
+        for key in (
+            "market_cents",
+            "sales_median_cents",
+            "latest_sale_cents",
+            "tcgplayer_cents",
+        )
         if key in deal
     )
 
@@ -572,7 +621,7 @@ def save_buy_state(state: dict):
     cutoff = time.time() - STATE_TTL_SECONDS
     for name in ("attempted", "shipping_short"):
         state[name] = {key: seen for key, seen in state[name].items() if seen >= cutoff}
-    Path(BUY_STATE_FILE).write_text(json.dumps(state, indent=1), encoding="utf-8")
+    write_json(BUY_STATE_FILE, state, indent=1)
 
 
 def buyer_api(method: str, path: str, **kwargs) -> dict:
@@ -1023,6 +1072,11 @@ def describe(deal: dict) -> str:
             f" (median of {deal['sales_count']} recent sales: "
             f"{dollars(deal['sales_median_cents'])})"
         )
+    if "latest_sale_cents" in deal:
+        text += (
+            f" (latest sale {deal['latest_sale_day']}: "
+            f"{dollars(deal['latest_sale_cents'])})"
+        )
     if "tcgplayer_cents" in deal:
         text += (
             f" — {discount_pct(deal['price_cents'], deal['tcgplayer_cents']):.0f}% below TCGPlayer "
@@ -1044,6 +1098,11 @@ def discord_embed(deal: dict) -> dict:
         lines.append(
             f"Median of {deal['sales_count']} recent sales: "
             f"{dollars(deal['sales_median_cents'])}"
+        )
+    if "latest_sale_cents" in deal:
+        lines.append(
+            f"Latest sale ({deal['latest_sale_day']}): "
+            f"{dollars(deal['latest_sale_cents'])}"
         )
     if "tcgplayer_cents" in deal:
         discount = discount_pct(deal["price_cents"], deal["tcgplayer_cents"])
@@ -1199,7 +1258,7 @@ def check_for_deals(etag: str | None, state: dict) -> str | None:
     if deals is None:
         log("  Price export unchanged since last check.")
         return etag
-    if deals and MIN_RECENT_SALES > 0:
+    if deals and (MIN_RECENT_SALES > 0 or CHECK_LATEST_SALE):
         deals = confirm_with_sales(deals)
         log(f"  {len(deals)} confirmed by recent sales")
     # Validate against TCGPlayer if enabled (etched foils always), regardless of sales check
@@ -1250,6 +1309,14 @@ def main():
     log(f"  Re-alert : after a ≥{REALERT_DROP_PCT:g}% further price drop")
     log(f"  Cards    : {CONDITION_LABEL}, {finishes}")
     log(f"  Sales    : {sales_rule}")
+    log(
+        "  Latest   : "
+        + (
+            f"≥{MIN_DISCOUNT_PCT:g}% below the latest day's sales"
+            if CHECK_LATEST_SALE
+            else "not checked"
+        )
+    )
     log(f"  Alerts   : {'Discord + logs' if DISCORD_WEBHOOK_URL else 'logs only'}")
     log(f"  Interval : every {CHECK_INTERVAL}s")
     buy_list = load_buy_list()
